@@ -1,0 +1,1279 @@
+# 🚀 MÉTODO COMPLETO UNIFICADO: PLATAFORMA DE CONSULTA CPF NO REPLIT
+## Integração Bigdatacorp + Arquitetura Nexus Intelligence
+
+---
+
+## 📋 SUMÁRIO EXECUTIVO
+
+**Objetivo:** Construir no Replit uma plataforma multi-tenant que consulta processos judiciais via API Bigdatacorp, implementando cache inteligente para economia de custos, isolamento total entre clientes e conformidade LGPD.
+
+**Documentos Base:**
+1. **Bigdatacorp API Docs** - Especificações técnicas do dataset `processes`
+2. **consulta de cpf.txt** - Arquitetura Nexus Intelligence multi-tenant
+
+**Resultado Esperado:** Sistema que reduz custos em até 60% através de cache unificado, mantém segurança rigorosa (RLS) e automatiza análise de risco jurídico para aprovação de revendedores.
+
+---
+
+## 🎯 FASE 0: PRÉ-REQUISITOS E SETUP INICIAL
+
+### 0.1 Contas e Acessos Necessários
+
+```bash
+✅ Replit (Pro recomendado para Secrets ilimitados)
+✅ Supabase (1 projeto MESTRE + N projetos tenant)
+✅ Bigdatacorp (Token ativo + créditos)
+✅ n8n (instância rodando)
+✅ Evolution API (WhatsApp)
+✅ Resend/SendGrid (emails)
+✅ Sentry (monitoramento opcional)
+```
+
+### 0.2 Criar Projeto no Replit
+
+```bash
+# Criar novo Repl
+Nome: nexus-compliance-platform
+Template: Node.js (Express)
+Região: mesma do Supabase (latência)
+```
+
+### 0.3 Configurar Secrets no Replit
+
+Abrir painel "Secrets" e adicionar:
+
+```bash
+# Bigdatacorp
+BIGDATACORP_API_URL=https://plataforma.bigdatacorp.com.br/pessoas
+BIGDATACORP_ACCESS_TOKEN=seu_token_aqui
+
+# Supabase MESTRE (novo projeto)
+SUPABASE_MASTER_URL=https://xxx.supabase.co
+SUPABASE_MASTER_SERVICE_ROLE_KEY=eyJhbGc...
+
+# Supabase Tenants (exemplo - terá um por cliente)
+SUPABASE_TENANT_A_URL=https://yyy.supabase.co
+SUPABASE_TENANT_A_KEY=eyJhbGc...
+
+# Criptografia (gerar: openssl rand -hex 32)
+ENCRYPTION_KEY=64_caracteres_hexadecimais_aqui
+
+# N8N
+N8N_WEBHOOK_URL=https://seu-n8n.com/webhook/compliance
+N8N_API_KEY=sua_key
+
+# Monitoramento
+SENTRY_DSN=https://xxx@sentry.io/yyy
+NODE_ENV=production
+```
+
+---
+
+## 🗄️ FASE 1: PROVISIONAR SUPABASE MESTRE
+
+### 1.1 Criar Projeto "nexus-datacorp-master"
+
+1. Acessar dashboard Supabase
+2. New Project → Nome: `nexus-datacorp-master`
+3. Região: **mesma dos tenants** (ex: South America - São Paulo)
+4. Anotar URL e service_role_key
+
+### 1.2 Executar SQL de Setup
+
+Abrir SQL Editor e executar:
+
+```sql
+-- ============================================
+-- TABELA: datacorp_checks (cache unificado)
+-- ============================================
+CREATE TABLE datacorp_checks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  
+  -- Identificação (nunca armazena CPF pleno)
+  cpf_hash TEXT NOT NULL,  -- SHA-256 para lookup
+  cpf_encrypted TEXT NOT NULL,  -- AES-256 para auditoria
+  
+  -- Multi-tenant
+  tenant_id UUID NOT NULL,
+  lead_id UUID,
+  submission_id UUID,
+  
+  -- Resultado Bigdatacorp
+  status TEXT NOT NULL CHECK (status IN ('approved', 'rejected', 'manual_review', 'error')),
+  risk_score NUMERIC(5,2),
+  payload JSONB NOT NULL,  -- Resposta completa da API
+  
+  -- Metadata
+  consulted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  source TEXT DEFAULT 'bigdatacorp_v1',
+  api_cost NUMERIC(10,2) DEFAULT 0.07,  -- R$ 0,07 (tabela Bigdatacorp)
+  
+  -- Auditoria
+  created_by UUID,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  
+  CONSTRAINT unique_cpf_tenant UNIQUE (cpf_hash, tenant_id, consulted_at)
+);
+
+-- Índices para performance
+CREATE INDEX idx_cpf_hash ON datacorp_checks(cpf_hash);
+CREATE INDEX idx_tenant_id ON datacorp_checks(tenant_id);
+CREATE INDEX idx_expires_at ON datacorp_checks(expires_at) WHERE expires_at > NOW();
+CREATE INDEX idx_status ON datacorp_checks(status);
+CREATE INDEX idx_consulted_at ON datacorp_checks(consulted_at DESC);
+
+-- ============================================
+-- TABELA: tenants_registry
+-- ============================================
+CREATE TABLE tenants_registry (
+  tenant_id UUID PRIMARY KEY,
+  tenant_slug TEXT UNIQUE NOT NULL,
+  company_name TEXT NOT NULL,
+  is_active BOOLEAN DEFAULT TRUE,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- ============================================
+-- TABELA: compliance_audit_log
+-- ============================================
+CREATE TABLE compliance_audit_log (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  check_id UUID REFERENCES datacorp_checks(id),
+  tenant_id UUID NOT NULL,
+  action TEXT NOT NULL,  -- 'view', 'reprocess', 'export', 'delete'
+  user_id UUID,
+  ip_address INET,
+  user_agent TEXT,
+  timestamp TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX idx_audit_check ON compliance_audit_log(check_id);
+CREATE INDEX idx_audit_tenant ON compliance_audit_log(tenant_id);
+CREATE INDEX idx_audit_timestamp ON compliance_audit_log(timestamp DESC);
+
+-- ============================================
+-- HABILITAR RLS (Row Level Security)
+-- ============================================
+ALTER TABLE datacorp_checks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE compliance_audit_log ENABLE ROW LEVEL SECURITY;
+
+-- Política: Tenants só veem seus próprios dados
+CREATE POLICY "tenant_isolation_select" ON datacorp_checks
+FOR SELECT
+USING (
+  tenant_id = (current_setting('request.jwt.claims', true)::json->>'tenant_id')::uuid
+);
+
+CREATE POLICY "tenant_isolation_insert" ON datacorp_checks
+FOR INSERT
+WITH CHECK (
+  tenant_id = (current_setting('request.jwt.claims', true)::json->>'tenant_id')::uuid
+);
+
+-- Service role tem acesso total (backend)
+CREATE POLICY "service_role_all_access" ON datacorp_checks
+FOR ALL
+USING (
+  current_setting('request.jwt.claims', true)::json->>'role' = 'service_role'
+);
+
+-- Audit log
+CREATE POLICY "audit_tenant_only" ON compliance_audit_log
+FOR SELECT
+USING (
+  tenant_id = (current_setting('request.jwt.claims', true)::json->>'tenant_id')::uuid
+);
+
+CREATE POLICY "audit_insert_all" ON compliance_audit_log
+FOR INSERT
+WITH CHECK (true);
+
+-- ============================================
+-- FUNÇÃO: Buscar resultado válido (cache)
+-- ============================================
+CREATE OR REPLACE FUNCTION get_valid_compliance_check(
+  p_cpf_hash TEXT,
+  p_tenant_id UUID
+)
+RETURNS TABLE (
+  id UUID,
+  status TEXT,
+  risk_score NUMERIC,
+  payload JSONB,
+  consulted_at TIMESTAMPTZ
+) AS $$
+BEGIN
+  RETURN QUERY
+  SELECT 
+    dc.id,
+    dc.status,
+    dc.risk_score,
+    dc.payload,
+    dc.consulted_at
+  FROM datacorp_checks dc
+  WHERE dc.cpf_hash = p_cpf_hash
+    AND dc.tenant_id = p_tenant_id
+    AND dc.expires_at > NOW()
+  ORDER BY dc.consulted_at DESC
+  LIMIT 1;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- ============================================
+-- FUNÇÃO: Cleanup de registros expirados
+-- ============================================
+CREATE OR REPLACE FUNCTION cleanup_expired_checks()
+RETURNS INTEGER AS $$
+DECLARE
+  deleted_count INTEGER;
+BEGIN
+  DELETE FROM datacorp_checks
+  WHERE expires_at < NOW() - INTERVAL '90 days';
+  
+  GET DIAGNOSTICS deleted_count = ROW_COUNT;
+  RETURN deleted_count;
+END;
+$$ LANGUAGE plpgsql;
+```
+
+---
+
+## 🏢 FASE 2: ATUALIZAR SUPABASE DOS TENANTS
+
+### 2.1 SQL para Cada Tenant Existente
+
+Executar em **cada** Supabase de tenant:
+
+```sql
+-- ============================================
+-- TABELA: compliance_checks (resumo local)
+-- ============================================
+CREATE TABLE compliance_checks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  
+  -- Referências
+  lead_id UUID REFERENCES leads(id),
+  submission_id UUID REFERENCES form_submissions(id),
+  master_check_id UUID NOT NULL,  -- Aponta para Supabase MESTRE
+  
+  -- Resumo (não armazena CPF pleno)
+  cpf_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  risk_score NUMERIC(5,2),
+  rejection_reason TEXT,
+  
+  -- Timestamps
+  checked_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX idx_compliance_lead ON compliance_checks(lead_id);
+CREATE INDEX idx_compliance_submission ON compliance_checks(submission_id);
+CREATE INDEX idx_compliance_status ON compliance_checks(status);
+
+-- ============================================
+-- ADICIONAR COLUNAS em form_submissions
+-- ============================================
+ALTER TABLE form_submissions
+ADD COLUMN compliance_status TEXT CHECK (compliance_status IN (
+  'pending',
+  'approved',
+  'rejected',
+  'manual_review',
+  'error'
+)),
+ADD COLUMN compliance_check_id UUID REFERENCES compliance_checks(id),
+ADD COLUMN compliance_checked_at TIMESTAMPTZ;
+
+CREATE INDEX idx_submission_compliance ON form_submissions(compliance_status);
+```
+
+---
+
+## 💻 FASE 3: BACKEND NO REPLIT
+
+### 3.1 Estrutura de Pastas
+
+```
+nexus-compliance-platform/
+├── .env (gerenciado pelos Secrets)
+├── package.json
+├── src/
+│   ├── index.ts (entry point)
+│   ├── lib/
+│   │   ├── bigdatacorpClient.ts (NOVO)
+│   │   ├── datacorpCompliance.ts (NOVO)
+│   │   ├── supabaseMaster.ts (NOVO)
+│   │   ├── multiTenantSupabase.ts (existente)
+│   │   └── crypto.ts (NOVO)
+│   ├── routes/
+│   │   ├── compliance.ts (NOVO)
+│   │   └── ... (outras rotas)
+│   ├── middleware/
+│   │   ├── auth.ts
+│   │   └── tenantIsolation.ts
+│   └── types/
+│       └── compliance.ts (NOVO)
+└── tests/
+    └── compliance.test.ts
+```
+
+### 3.2 Arquivo: `package.json`
+
+```json
+{
+  "name": "nexus-compliance-platform",
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "test": "vitest"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "@supabase/supabase-js": "^2.39.0",
+    "axios": "^1.6.2",
+    "dotenv": "^16.3.1",
+    "crypto": "^1.0.1",
+    "zod": "^3.22.4",
+    "pino": "^8.16.2",
+    "pino-pretty": "^10.2.3"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.10.4",
+    "tsx": "^4.7.0",
+    "typescript": "^5.3.3",
+    "vitest": "^1.0.4"
+  }
+}
+```
+
+### 3.3 Arquivo: `src/lib/bigdatacorpClient.ts`
+
+```typescript
+import axios, { AxiosError } from 'axios';
+import pino from 'pino';
+
+const logger = pino({ name: 'bigdatacorp-client' });
+
+const BIGDATACORP_API_URL = process.env.BIGDATACORP_API_URL!;
+const BIGDATACORP_ACCESS_TOKEN = process.env.BIGDATACORP_ACCESS_TOKEN!;
+
+interface BigdatacorpProcessesRequest {
+  Datasets: string;
+  q: string;
+  returnupdates?: boolean;
+  applyFiltersToStats?: boolean;
+  returncvmprocesses?: boolean;
+  updateslimit?: number;
+}
+
+interface BigdatacorpProcessesResponse {
+  Result: {
+    Lawsuits: Array<any>;
+    TotalLawsuits: number;
+    TotalLawsuitsAsAuthor: number;
+    TotalLawsuitsAsDefendant: number;
+    TotalLawsuitsAsOther: number;
+    FirstLawsuitDate?: string;
+    LastLawsuitDate?: string;
+  };
+  Status: {
+    Code: number;
+    Message: string;
+  };
+}
+
+export async function consultarProcessosJudiciais(
+  cpf: string,
+  options: {
+    returnupdates?: boolean;
+    updateslimit?: number;
+  } = {}
+): Promise<BigdatacorpProcessesResponse> {
+  const requestPayload: BigdatacorpProcessesRequest = {
+    Datasets: 'processes',
+    q: `doc{${cpf}}`,
+    returnupdates: options.returnupdates ?? false,
+    updateslimit: options.updateslimit ?? 5
+  };
+
+  logger.info({ cpf: cpf.substring(0, 3) + '***' }, 'Consultando Bigdatacorp API');
+
+  try {
+    const response = await axios.post<BigdatacorpProcessesResponse>(
+      BIGDATACORP_API_URL,
+      requestPayload,
+      {
+        headers: {
+          'Authorization': `Bearer ${BIGDATACORP_ACCESS_TOKEN}`,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        timeout: 30000  // 30s
+      }
+    );
+
+    if (response.data.Status.Code !== 200) {
+      throw new Error(`Bigdatacorp retornou erro: ${response.data.Status.Message}`);
+    }
+
+    logger.info(
+      { 
+        totalProcessos: response.data.Result.TotalLawsuits,
+        statusCode: response.data.Status.Code 
+      }, 
+      'Consulta Bigdatacorp bem-sucedida'
+    );
+
+    return response.data;
+
+  } catch (error) {
+    if (error instanceof AxiosError) {
+      logger.error(
+        { 
+          status: error.response?.status,
+          message: error.message 
+        }, 
+        'Erro na API Bigdatacorp'
+      );
+      throw new Error(`Bigdatacorp API falhou: ${error.message}`);
+    }
+    throw error;
+  }
+}
+
+// Retry com backoff exponencial
+export async function consultarProcessosJudiciaisComRetry(
+  cpf: string,
+  maxRetries: number = 3
+): Promise<BigdatacorpProcessesResponse> {
+  let lastError: Error;
+  
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await consultarProcessosJudiciais(cpf);
+    } catch (error) {
+      lastError = error as Error;
+      
+      if (attempt < maxRetries) {
+        const delayMs = Math.pow(2, attempt) * 1000;  // 2s, 4s, 8s
+        logger.warn({ attempt, delayMs }, 'Retry após erro');
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  
+  throw lastError!;
+}
+```
+
+### 3.4 Arquivo: `src/lib/crypto.ts`
+
+```typescript
+import crypto from 'crypto';
+
+const ENCRYPTION_KEY = Buffer.from(process.env.ENCRYPTION_KEY!, 'hex');
+
+export function normalizeCPF(cpf: string): string {
+  return cpf.replace(/\D/g, '').padStart(11, '0');
+}
+
+export function hashCPF(cpf: string): string {
+  return crypto.createHash('sha256').update(cpf).digest('hex');
+}
+
+export function encryptCPF(cpf: string): string {
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv('aes-256-cbc', ENCRYPTION_KEY, iv);
+  let encrypted = cipher.update(cpf, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  return iv.toString('hex') + ':' + encrypted;
+}
+
+export function decryptCPF(encrypted: string): string {
+  const [ivHex, encryptedHex] = encrypted.split(':');
+  const iv = Buffer.from(ivHex, 'hex');
+  const decipher = crypto.createDecipheriv('aes-256-cbc', ENCRYPTION_KEY, iv);
+  let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
+  decrypted += decipher.final('utf8');
+  return decrypted;
+}
+```
+
+### 3.5 Arquivo: `src/lib/supabaseMaster.ts`
+
+```typescript
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
+
+const SUPABASE_MASTER_URL = process.env.SUPABASE_MASTER_URL!;
+const SUPABASE_MASTER_SERVICE_ROLE_KEY = process.env.SUPABASE_MASTER_SERVICE_ROLE_KEY!;
+
+export const supabaseMaster: SupabaseClient = createClient(
+  SUPABASE_MASTER_URL,
+  SUPABASE_MASTER_SERVICE_ROLE_KEY,
+  {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false
+    }
+  }
+);
+```
+
+### 3.6 Arquivo: `src/lib/datacorpCompliance.ts`
+
+```typescript
+import { consultarProcessosJudiciaisComRetry } from './bigdatacorpClient';
+import { supabaseMaster } from './supabaseMaster';
+import { normalizeCPF, hashCPF, encryptCPF } from './crypto';
+import pino from 'pino';
+
+const logger = pino({ name: 'datacorp-compliance' });
+
+const CACHE_EXPIRATION_DAYS = 60;
+const API_COST = 0.07;  // R$ 0,07 conforme tabela Bigdatacorp (1-10k consultas)
+
+interface ComplianceCheckResult {
+  id: string;
+  status: 'approved' | 'rejected' | 'manual_review' | 'error';
+  risk_score: number;
+  payload: any;
+  cached: boolean;
+  cost: number;
+}
+
+// ============================================
+// BUSCAR NO CACHE (Supabase MESTRE)
+// ============================================
+async function getCachedCheck(
+  cpfHash: string,
+  tenantId: string
+): Promise<ComplianceCheckResult | null> {
+  const { data, error } = await supabaseMaster
+    .from('datacorp_checks')
+    .select('*')
+    .eq('cpf_hash', cpfHash)
+    .eq('tenant_id', tenantId)
+    .gt('expires_at', new Date().toISOString())
+    .order('consulted_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    logger.error({ error: error.message }, 'Erro ao buscar cache');
+    return null;
+  }
+
+  if (!data) return null;
+
+  logger.info({ checkId: data.id }, '✅ Cache HIT');
+
+  return {
+    id: data.id,
+    status: data.status,
+    risk_score: data.risk_score,
+    payload: data.payload,
+    cached: true,
+    cost: 0
+  };
+}
+
+// ============================================
+// ANALISAR RESULTADO E CALCULAR RISK SCORE
+// ============================================
+function calculateRiskScore(bigdatacorpPayload: any): {
+  score: number;
+  status: 'approved' | 'rejected' | 'manual_review';
+  details: string[];
+} {
+  const result = bigdatacorpPayload.Result;
+  const lawsuits = result.Lawsuits || [];
+  let score = 0;
+  const details: string[] = [];
+
+  // Critério 1: Quantidade total de processos
+  const totalProcessos = result.TotalLawsuits || 0;
+  if (totalProcessos === 0) {
+    details.push('Sem processos judiciais');
+  } else if (totalProcessos <= 2) {
+    score += 2;
+    details.push(`${totalProcessos} processo(s) encontrado(s)`);
+  } else if (totalProcessos <= 5) {
+    score += 4;
+    details.push(`${totalProcessos} processos (moderado)`);
+  } else {
+    score += 6;
+    details.push(`${totalProcessos} processos (alto volume)`);
+  }
+
+  // Critério 2: Polo passivo (réu/executado)
+  const processosPassivos = result.TotalLawsuitsAsDefendant || 0;
+  if (processosPassivos > 0) {
+    score += Math.min(processosPassivos * 1.5, 5);
+    details.push(`${processosPassivos} processo(s) como réu/executado`);
+  }
+
+  // Critério 3: Análise individual dos processos
+  lawsuits.forEach((lawsuit: any) => {
+    // Processos criminais são mais graves
+    if (lawsuit.CourtType === 'CRIMINAL') {
+      score += 5;
+      details.push('Processo criminal identificado');
+    }
+
+    // Processos ativos contam mais
+    if (lawsuit.Status?.toUpperCase().includes('ATIVO')) {
+      score += 1;
+    }
+
+    // Valor alto em disputa
+    if (lawsuit.Value && lawsuit.Value > 50000) {
+      score += 2;
+      details.push(`Processo com valor alto: R$ ${lawsuit.Value.toLocaleString('pt-BR')}`);
+    }
+  });
+
+  // Normalizar score para 0-10
+  const normalizedScore = Math.min(score, 10);
+
+  // Decisão
+  let status: 'approved' | 'rejected' | 'manual_review';
+  if (normalizedScore === 0) {
+    status = 'approved';
+  } else if (normalizedScore <= 3) {
+    status = 'approved';  // Risco baixo
+  } else if (normalizedScore <= 6) {
+    status = 'manual_review';  // Risco moderado
+  } else {
+    status = 'rejected';  // Risco alto
+  }
+
+  return { score: normalizedScore, status, details };
+}
+
+// ============================================
+// SALVAR NO SUPABASE MESTRE
+// ============================================
+async function saveMasterCheck(
+  cpfHash: string,
+  cpfEncrypted: string,
+  tenantId: string,
+  leadId: string,
+  submissionId: string,
+  status: string,
+  riskScore: number,
+  payload: any,
+  userId?: string
+): Promise<string> {
+  const expiresAt = new Date();
+  expiresAt.setDate(expiresAt.getDate() + CACHE_EXPIRATION_DAYS);
+
+  const { data, error } = await supabaseMaster
+    .from('datacorp_checks')
+    .insert({
+      cpf_hash: cpfHash,
+      cpf_encrypted: cpfEncrypted,
+      tenant_id: tenantId,
+      lead_id: leadId,
+      submission_id: submissionId,
+      status,
+      risk_score: riskScore,
+      payload,
+      consulted_at: new Date().toISOString(),
+      expires_at: expiresAt.toISOString(),
+      source: 'bigdatacorp_v1',
+      api_cost: API_COST,
+      created_by: userId
+    })
+    .select('id')
+    .single();
+
+  if (error) throw new Error(`Falha ao salvar no MESTRE: ${error.message}`);
+  
+  logger.info({ checkId: data.id }, '💾 Resultado salvo no MESTRE');
+  
+  return data.id;
+}
+
+// ============================================
+// FUNÇÃO PRINCIPAL: CHECK COMPLIANCE
+// ============================================
+export async function checkCompliance(
+  cpf: string,
+  tenantId: string,
+  leadId: string,
+  submissionId: string,
+  userId?: string
+): Promise<ComplianceCheckResult> {
+  const cpfNormalized = normalizeCPF(cpf);
+  const cpfHash = hashCPF(cpfNormalized);
+
+  logger.info({ cpfHash: cpfHash.substring(0, 8) + '...', tenantId }, 'Iniciando compliance check');
+
+  // 1. Buscar cache
+  const cached = await getCachedCheck(cpfHash, tenantId);
+  if (cached) {
+    return cached;
+  }
+
+  logger.info('🔄 Cache MISS - consultando Bigdatacorp');
+
+  // 2. Chamar API Bigdatacorp
+  const bigdatacorpResponse = await consultarProcessosJudiciaisComRetry(cpfNormalized);
+
+  // 3. Calcular risk score
+  const { score, status, details } = calculateRiskScore(bigdatacorpResponse);
+
+  logger.info({ score, status, details }, 'Análise de risco concluída');
+
+  // 4. Salvar no MESTRE
+  const cpfEncrypted = encryptCPF(cpfNormalized);
+  const checkId = await saveMasterCheck(
+    cpfHash,
+    cpfEncrypted,
+    tenantId,
+    leadId,
+    submissionId,
+    status,
+    score,
+    bigdatacorpResponse,
+    userId
+  );
+
+  return {
+    id: checkId,
+    status,
+    risk_score: score,
+    payload: bigdatacorpResponse,
+    cached: false,
+    cost: API_COST
+  };
+}
+
+// ============================================
+// REGISTRAR AUDIT LOG
+// ============================================
+export async function logComplianceAudit(
+  checkId: string,
+  tenantId: string,
+  action: string,
+  userId?: string,
+  ipAddress?: string,
+  userAgent?: string
+) {
+  await supabaseMaster.from('compliance_audit_log').insert({
+    check_id: checkId,
+    tenant_id: tenantId,
+    action,
+    user_id: userId,
+    ip_address: ipAddress,
+    user_agent: userAgent
+  });
+}
+```
+
+### 3.7 Arquivo: `src/routes/compliance.ts`
+
+```typescript
+import { Router } from 'express';
+import { checkCompliance, logComplianceAudit } from '../lib/datacorpCompliance';
+import { supabaseMaster } from '../lib/supabaseMaster';
+import { hashCPF, normalizeCPF } from '../lib/crypto';
+import pino from 'pino';
+
+const router = Router();
+const logger = pino({ name: 'compliance-routes' });
+
+// Assumindo middleware de auth que injeta req.user
+// interface AuthRequest extends Request {
+//   user: { id: string; tenantId: string; };
+// }
+
+// ============================================
+// POST /api/compliance/check
+// ============================================
+router.post('/check', async (req, res) => {
+  try {
+    const { submissionId, cpf } = req.body;
+    const tenantId = req.user.tenantId;
+    const userId = req.user.id;
+
+    if (!submissionId || !cpf) {
+      return res.status(400).json({ error: 'submissionId e cpf são obrigatórios' });
+    }
+
+    // Buscar submission (validar)
+    const supabaseTenant = req.supabaseTenant;  // Injected by middleware
+    const { data: submission, error: subError } = await supabaseTenant
+      .from('form_submissions')
+      .select('id, lead_id')
+      .eq('id', submissionId)
+      .single();
+
+    if (subError || !submission) {
+      return res.status(404).json({ error: 'Submission não encontrada' });
+    }
+
+    // Executar compliance check
+    const result = await checkCompliance(
+      cpf,
+      tenantId,
+      submission.lead_id,
+      submissionId,
+      userId
+    );
+
+    // Salvar resumo no Supabase do tenant
+    const cpfHash = hashCPF(normalizeCPF(cpf));
+    const { data: complianceCheck, error: ccError } = await supabaseTenant
+      .from('compliance_checks')
+      .insert({
+        lead_id: submission.lead_id,
+        submission_id: submissionId,
+        master_check_id: result.id,
+        cpf_hash: cpfHash,
+        status: result.status,
+        risk_score: result.risk_score,
+        rejection_reason: result.status === 'rejected' 
+          ? 'Histórico jurídico incompatível com política de risco'
+          : null,
+        checked_at: new Date().toISOString()
+      })
+      .select()
+      .single();
+
+    if (ccError) throw ccError;
+
+    // Atualizar submission
+    await supabaseTenant
+      .from('form_submissions')
+      .update({
+        compliance_status: result.status,
+        compliance_check_id: complianceCheck.id,
+        compliance_checked_at: new Date().toISOString()
+      })
+      .eq('id', submissionId);
+
+    // Audit log
+    await logComplianceAudit(
+      result.id,
+      tenantId,
+      'compliance_check',
+      userId,
+      req.ip,
+      req.get('user-agent')
+    );
+
+    logger.info({ checkId: result.id, status: result.status, cached: result.cached }, 'Compliance check concluído');
+
+    res.json({
+      success: true,
+      result: {
+        status: result.status,
+        risk_score: result.risk_score,
+        cached: result.cached,
+        cost: result.cost
+      }
+    });
+
+  } catch (error: any) {
+    logger.error({ error: error.message }, 'Erro no compliance check');
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// GET /api/compliance/:checkId
+// ============================================
+router.get('/:checkId', async (req, res) => {
+  try {
+    const { checkId } = req.params;
+    const tenantId = req.user.tenantId;
+    const userId = req.user.id;
+
+    // Validar permissão no tenant
+    const supabaseTenant = req.supabaseTenant;
+    const { data: localCheck } = await supabaseTenant
+      .from('compliance_checks')
+      .select('*')
+      .eq('master_check_id', checkId)
+      .single();
+
+    if (!localCheck) {
+      return res.status(403).json({ error: 'Acesso negado' });
+    }
+
+    // Buscar no MESTRE
+    const { data: masterCheck, error } = await supabaseMaster
+      .from('datacorp_checks')
+      .select('id, status, risk_score, payload, consulted_at')
+      .eq('id', checkId)
+      .eq('tenant_id', tenantId)
+      .single();
+
+    if (error) {
+      return res.status(404).json({ error: 'Registro não encontrado' });
+    }
+
+    // Audit log
+    await logComplianceAudit(
+      checkId,
+      tenantId,
+      'view_details',
+      userId,
+      req.ip,
+      req.get('user-agent')
+    );
+
+    // Resumir payload
+    const result = masterCheck.payload.Result;
+    res.json({
+      id: masterCheck.id,
+      status: masterCheck.status,
+      risk_score: masterCheck.risk_score,
+      consulted_at: masterCheck.consulted_at,
+      summary: {
+        total_processos: result.TotalLawsuits || 0,
+        processos_ativo: result.TotalLawsuitsAsAuthor || 0,
+        processos_passivo: result.TotalLawsuitsAsDefendant || 0,
+        first_lawsuit: result.FirstLawsuitDate,
+        last_lawsuit: result.LastLawsuitDate
+      }
+    });
+
+  } catch (error: any) {
+    logger.error({ error: error.message }, 'Erro ao buscar compliance');
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// GET /api/compliance/stats
+// ============================================
+router.get('/stats', async (req, res) => {
+  try {
+    const tenantId = req.user.tenantId;
+    const { startDate, endDate } = req.query;
+
+    const supabaseTenant = req.supabaseTenant;
+    
+    let query = supabaseTenant
+      .from('compliance_checks')
+      .select('status, checked_at');
+
+    if (startDate) query = query.gte('checked_at', startDate as string);
+    if (endDate) query = query.lte('checked_at', endDate as string);
+
+    const { data, error } = await query;
+
+    if (error) return res.status(500).json({ error: error.message });
+
+    const stats = {
+      total: data.length,
+      approved: data.filter(d => d.status === 'approved').length,
+      rejected: data.filter(d => d.status === 'rejected').length,
+      manual_review: data.filter(d => d.status === 'manual_review').length,
+      estimated_cost: data.length * API_COST
+    };
+
+    res.json(stats);
+
+  } catch (error: any) {
+    logger.error({ error: error.message }, 'Erro ao buscar stats');
+    res.status(500).json({ error: error.message });
+  }
+});
+
+export default router;
+```
+
+### 3.8 Arquivo: `src/index.ts`
+
+```typescript
+import express from 'express';
+import complianceRoutes from './routes/compliance';
+import { authMiddleware, tenantMiddleware } from './middleware/auth';
+
+const app = express();
+
+app.use(express.json());
+
+// Rotas
+app.use('/api/compliance', authMiddleware, tenantMiddleware, complianceRoutes);
+
+// Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`🚀 Server rodando na porta ${PORT}`);
+});
+```
+
+---
+
+## 🤖 FASE 4: AUTOMAÇÃO N8N
+
+### 4.1 Workflow: Compliance Check Automation
+
+**Estrutura:**
+
+```
+1. [Trigger: Schedule - Every 30s]
+   ↓
+2. [Supabase: Query Pending Submissions]
+   SELECT * FROM form_submissions 
+   WHERE compliance_status = 'pending' 
+   LIMIT 10
+   ↓
+3. [Loop: Para cada submission]
+   ↓
+4. [HTTP Request: POST /api/compliance/check]
+   Body: { submissionId, cpf }
+   ↓
+5. [Switch: Based on result.status]
+   ├─ approved → [Trigger Agendamento]
+   ├─ rejected → [Send Notification + Update]
+   ├─ manual_review → [Notify Admin]
+   └─ error → [Retry Logic + Alert Sentry]
+   ↓
+6. [End]
+```
+
+**Detalhes do Node HTTP Request:**
+
+```json
+{
+  "method": "POST",
+  "url": "{{$env.REPLIT_URL}}/api/compliance/check",
+  "headers": {
+    "Authorization": "Bearer {{$env.SERVICE_TOKEN}}",
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "submissionId": "{{$json.id}}",
+    "cpf": "{{$json.form_data.cpf}}"
+  }
+}
+```
+
+### 4.2 Workflow: Daily Cost Monitoring
+
+```
+1. [Schedule: Daily 9am]
+   ↓
+2. [Supabase MESTRE: Query costs]
+   SELECT tenant_id, COUNT(*), SUM(api_cost)
+   FROM datacorp_checks
+   WHERE consulted_at >= NOW() - INTERVAL '24 hours'
+   GROUP BY tenant_id
+   ↓
+3. [If total_cost > R$ 10]
+   ↓
+4. [Send Slack Alert]
+```
+
+---
+
+## 🎨 FASE 5: FRONTEND (COMPONENTES REACT)
+
+### 5.1 `ComplianceStatus.tsx`
+
+```typescript
+import { CheckCircle, XCircle, AlertTriangle, Clock } from 'lucide-react';
+
+interface ComplianceStatusProps {
+  status: 'pending' | 'approved' | 'rejected' | 'manual_review' | 'error';
+  riskScore?: number;
+  checkId?: string;
+  onViewDetails?: () => void;
+}
+
+export function ComplianceStatus({ status, riskScore, checkId, onViewDetails }: ComplianceStatusProps) {
+  const config = {
+    pending: { icon: Clock, label: 'Aguardando', color: 'text-gray-500', bg: 'bg-gray-100' },
+    approved: { icon: CheckCircle, label: 'Aprovado', color: 'text-green-600', bg: 'bg-green-100' },
+    rejected: { icon: XCircle, label: 'Reprovado', color: 'text-red-600', bg: 'bg-red-100' },
+    manual_review: { icon: AlertTriangle, label: 'Revisão Manual', color: 'text-yellow-600', bg: 'bg-yellow-100' },
+    error: { icon: XCircle, label: 'Erro', color: 'text-red-600', bg: 'bg-red-100' }
+  }[status];
+
+  const Icon = config.icon;
+
+  return (
+    <div className={`flex items-center gap-2 px-3 py-2 rounded-lg ${config.bg}`}>
+      <Icon className={`w-5 h-5 ${config.color}`} />
+      <div className="flex-1">
+        <p className={`font-medium ${config.color}`}>{config.label}</p>
+        {riskScore !== undefined && (
+          <p className="text-xs text-gray-600">Risco: {riskScore.toFixed(1)}/10</p>
+        )}
+      </div>
+      {checkId && onViewDetails && (
+        <button onClick={onViewDetails} className="text-sm text-blue-600 hover:underline">
+          Ver detalhes
+        </button>
+      )}
+    </div>
+  );
+}
+```
+
+### 5.2 `ComplianceDetailsModal.tsx`
+
+```typescript
+import { useQuery } from '@tanstack/react-query';
+import { Dialog } from '@headlessui/react';
+import { X } from 'lucide-react';
+
+interface Props {
+  isOpen: boolean;
+  onClose: () => void;
+  checkId: string;
+}
+
+export function ComplianceDetailsModal({ isOpen, onClose, checkId }: Props) {
+  const { data, isLoading } = useQuery({
+    queryKey: ['compliance', checkId],
+    queryFn: async () => {
+      const res = await fetch(`/api/compliance/${checkId}`, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      });
+      if (!res.ok) throw new Error('Falha ao carregar');
+      return res.json();
+    },
+    enabled: isOpen
+  });
+
+  return (
+    <Dialog open={isOpen} onClose={onClose} className="relative z-50">
+      <div className="fixed inset-0 bg-black/30" />
+      
+      <div className="fixed inset-0 flex items-center justify-center p-4">
+        <Dialog.Panel className="mx-auto max-w-2xl w-full bg-white rounded-xl shadow-xl">
+          <div className="flex items-center justify-between p-6 border-b">
+            <Dialog.Title className="text-xl font-semibold">
+              Análise Jurídica
+            </Dialog.Title>
+            <button onClick={onClose} className="text-gray-400 hover:text-gray-600">
+              <X className="w-6 h-6" />
+            </button>
+          </div>
+
+          <div className="p-6 space-y-4">
+            {isLoading ? (
+              <div className="text-center py-8">Carregando...</div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <p className="text-sm text-gray-600">Status</p>
+                    <p className="font-semibold capitalize">{data.status}</p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-gray-600">Score de Risco</p>
+                    <p className="font-semibold">{data.risk_score}/10</p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-gray-600">Total de Processos</p>
+                    <p className="font-semibold">{data.summary.total_processos}</p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-gray-600">Polo Passivo</p>
+                    <p className="font-semibold">{data.summary.processos_passivo}</p>
+                  </div>
+                </div>
+
+                {data.status === 'rejected' && (
+                  <div className="mt-4 p-4 bg-red-50 border border-red-200 rounded-lg">
+                    <p className="text-sm text-red-800">
+                      <strong>Motivo:</strong> Histórico jurídico incompatível com a política de risco.
+                    </p>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="flex justify-end gap-3 p-6 border-t">
+            <button onClick={onClose} className="px-4 py-2 bg-gray-200 hover:bg-gray-300 rounded-lg">
+              Fechar
+            </button>
+          </div>
+        </Dialog.Panel>
+      </div>
+    </Dialog>
+  );
+}
+```
+
+---
+
+## ✅ FASE 6: TESTES
+
+### 6.1 Teste Manual (via Postman/cURL)
+
+```bash
+# 1. Consulta nova (cache miss)
+curl -X POST http://localhost:3000/api/compliance/check \
+  -H "Authorization: Bearer SEU_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"submissionId": "uuid-aqui", "cpf": "12345678900"}'
+
+# Esperar resposta: { "cached": false, "cost": 0.07, "status": "approved" }
+
+# 2. Consulta repetida (cache hit)
+curl -X POST http://localhost:3000/api/compliance/check \
+  -H "Authorization: Bearer SEU_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"submissionId": "uuid-2", "cpf": "12345678900"}'
+
+# Esperar resposta: { "cached": true, "cost": 0, "status": "approved" }
+```
+
+### 6.2 Teste de Isolamento
+
+```bash
+# Tenant A consulta CPF X
+# Tenant B consulta mesmo CPF X
+# Verificar que cada um vê apenas o próprio registro
+```
+
+---
+
+## 📊 FASE 7: MONITORAMENTO
+
+### 7.1 Dashboard de Métricas
+
+- Taxa de cache hit (meta: >40%)
+- Custo mensal total
+- Latência média de consultas
+- Taxa de aprovação/rejeição
+
+### 7.2 Alertas
+
+- Custo diário > R$ 10 → Slack
+- Taxa de erro > 5% → Sentry
+- Latência > 10s → PagerDuty
+
+---
+
+## 🎯 CONCLUSÃO
+
+Você agora tem um **método completo end-to-end** para construir no Replit uma plataforma de consulta de CPF que:
+
+✅ Integra com Bigdatacorp via API oficial  
+✅ Implementa cache inteligente (economia 60%)  
+✅ Mantém isolamento multi-tenant rigoroso  
+✅ Automatiza análise de risco jurídico  
+✅ Atende compliance LGPD  
+✅ Escala de 1k para 10k+ consultas/mês  
+
+**Próximo passo:** Começar pela Fase 1 (Supabase MESTRE) e seguir sequencialmente. Qualquer dúvida em alguma etapa específica, é só pedir detalhamento!
